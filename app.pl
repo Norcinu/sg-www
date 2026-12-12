@@ -13,22 +13,41 @@ my $STATE_FILE     = path(__FILE__)->sibling('countdown_state.json');
 my $BASE_DAYS      = 21; # 3 weeks
 my $EXTEND_DAYS    = 7;  # 1 week per extension
 my $MAX_EXTENSIONS = 3;
+my $MAX_COUNTDOWNS = 5;
 
 sub today_midnight {
     my $now = localtime;
     return Time::Piece->strptime($now->ymd, '%Y-%m-%d');
 }
 
+sub make_id {
+    return sprintf('%x%04x', time, int(rand(0xffff)));
+}
+
 sub load_state {
     if (-e $STATE_FILE) {
-        return decode_json($STATE_FILE->slurp);
+        my $data = decode_json($STATE_FILE->slurp);
+
+        # Auto-migrate legacy single-countdown JSON format if present
+        if (ref $data eq 'HASH' && !exists $data->{countdowns} && exists $data->{start_date}) {
+            my $migrated = {
+                countdowns => [{
+                    id         => make_id(),
+                    name       => 'Primary Countdown',
+                    start_date => $data->{start_date},
+                    extensions => $data->{extensions} // 0,
+                    completed  => $data->{completed}  // 0,
+                }],
+            };
+            save_state($migrated);
+            return $migrated;
+        }
+
+        $data->{countdowns} //= [];
+        return $data;
     }
 
-    my $state = {
-        start_date => today_midnight()->ymd,
-        extensions => 0,
-        completed  => 0,
-    };
+    my $state = {countdowns => []};
     save_state($state);
     return $state;
 }
@@ -37,40 +56,73 @@ sub save_state ($state) {
     $STATE_FILE->spew(encode_json($state));
 }
 
-get '/' => sub ($c) {
-    my $state = load_state();
-    my $start = Time::Piece->strptime($state->{start_date}, '%Y-%m-%d');
+sub find_countdown ($state, $id) {
+    return unless defined $id;
+    for my $item (@{$state->{countdowns}}) {
+        return $item if ($item->{id} // '') eq $id;
+    }
+    return undef;
+}
+
+sub compute_metrics ($item) {
+    my $start = Time::Piece->strptime($item->{start_date}, '%Y-%m-%d');
     my $today = today_midnight();
 
     my $days_passed = int(($today - $start) / ONE_DAY);
     $days_passed = 0 if $days_passed < 0;
 
-    my $total_target_days = $BASE_DAYS + ($state->{extensions} * $EXTEND_DAYS);
+    my $total_target_days = $BASE_DAYS + ($item->{extensions} * $EXTEND_DAYS);
     my $days_remaining    = $total_target_days - $days_passed;
     $days_remaining       = 0 if $days_remaining < 0;
 
     my $is_due       = ($days_passed >= $total_target_days);
-    my $can_extend   = ($state->{extensions} < $MAX_EXTENSIONS);
-    my $hard_stopped = ($is_due && !$can_extend && !$state->{completed});
+    my $can_extend   = ($item->{extensions} < $MAX_EXTENSIONS);
+    my $hard_stopped = ($is_due && !$can_extend && !$item->{completed});
 
-    $c->stash(
+    return {
+        id                => $item->{id},
+        name              => $item->{name},
         start_date        => $start->ymd,
         current_date      => $today->ymd,
         days_passed       => $days_passed,
         days_remaining    => $days_remaining,
         total_target_days => $total_target_days,
-        extensions_used   => $state->{extensions},
+        extensions_used   => $item->{extensions},
         max_extensions    => $MAX_EXTENSIONS,
-        completed         => $state->{completed},
+        completed         => $item->{completed},
         is_due            => $is_due,
         can_extend        => $can_extend,
         hard_stopped      => $hard_stopped,
-    );
+    };
+}
 
+get '/' => sub ($c) {
+    my $state = load_state();
+    my @cards = map { compute_metrics($_) } @{$state->{countdowns}};
+
+    $c->stash(
+        countdowns     => \@cards,
+        count          => scalar(@cards),
+        max_countdowns => $MAX_COUNTDOWNS,
+    );
     $c->render(template => 'index');
 };
 
-# Validate CSRF token for all state-changing POST routes
+get '/manage' => sub ($c) {
+    my $state = load_state();
+    my @cards = map { compute_metrics($_) } @{$state->{countdowns}};
+
+    $c->stash(
+        countdowns     => \@cards,
+        count          => scalar(@cards),
+        max_countdowns => $MAX_COUNTDOWNS,
+        error          => $c->flash('error'),
+        notice         => $c->flash('notice'),
+    );
+    $c->render(template => 'manage');
+};
+
+# Validate CSRF token for all browser POST routes
 under sub ($c) {
     my $v = $c->validation;
     return 1 unless $v->csrf_protect->has_error('csrf_token');
@@ -79,24 +131,91 @@ under sub ($c) {
     return undef;
 };
 
-post '/complete' => sub ($c) {
+post '/add' => sub ($c) {
     my $state = load_state();
-    $state->{completed} = 1;
+    my $name  = $c->param('name') // '';
+    $name =~ s/\A\s+|\s+\z//g;
+
+    if (@{$state->{countdowns}} >= $MAX_COUNTDOWNS) {
+        $c->flash(error => "Maximum of $MAX_COUNTDOWNS countdowns reached.");
+        return $c->redirect_to('/manage');
+    }
+
+    if ($name eq '' || length($name) > 60) {
+        $c->flash(error => 'Please enter a countdown name between 1 and 60 characters.');
+        return $c->redirect_to('/manage');
+    }
+
+    for my $existing (@{$state->{countdowns}}) {
+        if (lc($existing->{name}) eq lc($name)) {
+            $c->flash(error => "A countdown named \"$name\" already exists.");
+            return $c->redirect_to('/manage');
+        }
+    }
+
+    push @{$state->{countdowns}}, {
+        id         => make_id(),
+        name       => $name,
+        start_date => today_midnight()->ymd,
+        extensions => 0,
+        completed  => 0,
+    };
     save_state($state);
+
+    $c->flash(notice => "Added \"$name\".");
     $c->redirect_to('/');
 };
 
-post '/extend' => sub ($c) {
+post '/remove/:id' => sub ($c) {
+    my $id    = $c->param('id');
     my $state = load_state();
-    if (!$state->{completed} && $state->{extensions} < $MAX_EXTENSIONS) {
-        $state->{extensions}++;
+    my $item  = find_countdown($state, $id);
+
+    if ($item) {
+        my $removed_name = $item->{name};
+        @{$state->{countdowns}} = grep { $_->{id} ne $id } @{$state->{countdowns}};
+        save_state($state);
+        $c->flash(notice => "Removed \"$removed_name\".");
+    }
+
+    $c->redirect_to('/manage');
+};
+
+post '/complete/:id' => sub ($c) {
+    my $id    = $c->param('id');
+    my $state = load_state();
+    my $item  = find_countdown($state, $id);
+
+    if ($item && !$item->{completed}) {
+        $item->{completed} = 1;
         save_state($state);
     }
     $c->redirect_to('/');
 };
 
-post '/reset' => sub ($c) {
-    unlink $STATE_FILE if -e $STATE_FILE;
+post '/extend/:id' => sub ($c) {
+    my $id    = $c->param('id');
+    my $state = load_state();
+    my $item  = find_countdown($state, $id);
+
+    if ($item && !$item->{completed} && $item->{extensions} < $MAX_EXTENSIONS) {
+        $item->{extensions}++;
+        save_state($state);
+    }
+    $c->redirect_to('/');
+};
+
+post '/reset/:id' => sub ($c) {
+    my $id    = $c->param('id');
+    my $state = load_state();
+    my $item  = find_countdown($state, $id);
+
+    if ($item) {
+        $item->{start_date} = today_midnight()->ymd;
+        $item->{extensions} = 0;
+        $item->{completed}  = 0;
+        save_state($state);
+    }
     $c->redirect_to('/');
 };
 
@@ -104,32 +223,80 @@ app->start;
 
 __DATA__
 
-@@ index.html.ep
+@@ layouts/default.html.ep
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>3-Week Countdown</title>
+  <title><%= title %></title>
   <style>
+    * { box-sizing: border-box; }
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      max-width: 540px;
-      margin: 3rem auto;
-      padding: 0 1rem;
+      max-width: 1120px;
+      margin: 2.5rem auto;
+      padding: 0 1.25rem;
       line-height: 1.5;
       color: #1f2328;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.75rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid #d0d7de;
+    }
+    .topbar h1 {
+      font-size: 1.45rem;
+      margin: 0;
+    }
+    .nav-link {
+      display: inline-block;
+      padding: 0.45rem 0.95rem;
+      border-radius: 6px;
+      border: 1px solid #d0d7de;
+      background: #f6f8fa;
+      color: #1f2328;
+      text-decoration: none;
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+    .nav-link:hover { background: #eaeef2; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 1.5rem;
+    }
+    /* Center the final card when there is an odd count (1, 3, or 5) */
+    .grid > .card:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+      width: 100%;
+      max-width: calc(50% - 0.75rem);
+      margin: 0 auto;
+    }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: 1fr; }
+      .grid > .card:last-child:nth-child(odd) { max-width: 100%; }
     }
     .card {
       border: 1px solid #d0d7de;
       border-radius: 8px;
       padding: 1.5rem;
       background: #f6f8fa;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .card h2 {
+      margin: 0 0 0.75rem 0;
+      font-size: 1.2rem;
     }
     .stats {
       list-style: none;
       padding: 0;
-      margin: 1rem 0;
+      margin: 0.5rem 0 1rem 0;
     }
     .stats li {
       padding: 0.4rem 0;
@@ -139,66 +306,190 @@ __DATA__
     }
     .actions {
       display: flex;
+      flex-wrap: wrap;
       gap: 0.75rem;
+      margin-top: 1rem;
+    }
+    .card-footer {
       margin-top: 1.25rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid #e5e8ec;
+      display: flex;
+      justify-content: flex-end;
     }
     button {
-      padding: 0.55rem 1.1rem;
+      padding: 0.5rem 1rem;
       border-radius: 6px;
       border: 1px solid #1f2328;
-      font-size: 0.95rem;
+      font-size: 0.9rem;
       cursor: pointer;
     }
     .btn-complete { background: #1a7f37; color: #fff; border-color: #1a7f37; }
     .btn-extend   { background: #0969da; color: #fff; border-color: #0969da; }
-    .btn-reset    { background: #fff; color: #57606a; border-color: #d0d7de; margin-top: 1.5rem; }
+    .btn-danger   { background: #cf222e; color: #fff; border-color: #cf222e; }
+    .btn-reset    { background: #fff; color: #57606a; border-color: #d0d7de; font-size: 0.82rem; padding: 0.35rem 0.75rem; }
     .banner {
       padding: 0.75rem 1rem;
       border-radius: 6px;
       font-weight: 600;
-      margin-top: 1rem;
+      margin-top: 0.75rem;
     }
     .banner-done { background: #dafbe1; color: #116329; }
     .banner-stop { background: #ffebe9; color: #82071e; }
+    .manage-box {
+      max-width: 640px;
+      margin: 0 auto;
+    }
+    .form-row {
+      display: flex;
+      gap: 0.75rem;
+      margin-top: 0.75rem;
+    }
+    .form-row input[type="text"] {
+      flex: 1;
+      padding: 0.55rem 0.75rem;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 0.95rem;
+    }
+    .manage-list {
+      list-style: none;
+      padding: 0;
+      margin: 1rem 0 0 0;
+    }
+    .manage-list li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.65rem 0;
+      border-bottom: 1px solid #e5e8ec;
+    }
+    .empty-state {
+      text-align: center;
+      padding: 3rem 1rem;
+      border: 1px dashed #d0d7de;
+      border-radius: 8px;
+      background: #f6f8fa;
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>Countdown Tracker</h2>
-    <ul class="stats">
-      <li><span>Start Date</span> <strong><%= $start_date %></strong></li>
-      <li><span>Current Date</span> <strong><%= $current_date %></strong></li>
-      <li><span>Days Passed</span> <strong><%= $days_passed %> / <%= $total_target_days %></strong></li>
-      <li><span>Days Remaining</span> <strong><%= $days_remaining %></strong></li>
-      <li><span>Extensions Used</span> <strong><%= $extensions_used %> / <%= $max_extensions %></strong></li>
-    </ul>
+  <%= content %>
+</body>
+</html>
 
-    % if ($completed) {
-      <div class="banner banner-done">Countdown completed and stopped.</div>
-    % } elsif ($hard_stopped) {
-      <div class="banner banner-stop">Final extension reached (3 of 3). Countdown stopped.</div>
-    % } elsif ($is_due) {
-      <p><strong>Time is up!</strong> Mark as completed or extend by 1 week.</p>
-      <div class="actions">
-        <form method="post" action="/complete">
-          %= csrf_field
-          <button type="submit" class="btn-complete">Completed</button>
-        </form>
-        % if ($can_extend) {
-          <form method="post" action="/extend">
+@@ index.html.ep
+% layout 'default';
+% title 'Countdown Tracker';
+<div class="topbar">
+  <h1>Countdown Tracker (<%= $count %> / <%= $max_countdowns %>)</h1>
+  <a href="/manage" class="nav-link">Add / Remove Countdowns</a>
+</div>
+
+% if (!@$countdowns) {
+  <div class="empty-state">
+    <p>No active countdowns yet.</p>
+    <a href="/manage" class="nav-link">Create your first countdown</a>
+  </div>
+% } else {
+  <div class="grid">
+    % for my $item (@$countdowns) {
+      <div class="card">
+        <div>
+          <h2><%= $item->{name} %></h2>
+          <ul class="stats">
+            <li><span>Start Date</span> <strong><%= $item->{start_date} %></strong></li>
+            <li><span>Current Date</span> <strong><%= $item->{current_date} %></strong></li>
+            <li><span>Days Passed</span> <strong><%= $item->{days_passed} %> / <%= $item->{total_target_days} %></strong></li>
+            <li><span>Days Remaining</span> <strong><%= $item->{days_remaining} %></strong></li>
+            <li><span>Extensions Used</span> <strong><%= $item->{extensions_used} %> / <%= $item->{max_extensions} %></strong></li>
+          </ul>
+
+          % if ($item->{completed}) {
+            <div class="banner banner-done">Countdown completed and stopped.</div>
+          % } elsif ($item->{hard_stopped}) {
+            <div class="banner banner-stop">Final extension reached (3 of 3). Countdown stopped.</div>
+          % } elsif ($item->{is_due}) {
+            <p><strong>Time is up!</strong> Mark as completed or extend by 1 week.</p>
+            <div class="actions">
+              <form method="post" action="/complete/<%= $item->{id} %>">
+                %= csrf_field
+                <button type="submit" class="btn-complete">Completed</button>
+              </form>
+              % if ($item->{can_extend}) {
+                <form method="post" action="/extend/<%= $item->{id} %>">
+                  %= csrf_field
+                  <button type="submit" class="btn-extend">Extend (+1 Week)</button>
+                </form>
+              % }
+            </div>
+          % } else {
+            <p>Countdown active — check back daily.</p>
+          % }
+        </div>
+
+        <div class="card-footer">
+          <form method="post" action="/reset/<%= $item->{id} %>" onsubmit="return confirm('Reset timer for &quot;<%= $item->{name} %>&quot; back to Day 0?');">
             %= csrf_field
-            <button type="submit" class="btn-extend">Extend (+1 Week)</button>
+            <button type="submit" class="btn-reset">Reset Timer</button>
           </form>
-        % }
+        </div>
       </div>
+    % }
+  </div>
+% }
+
+@@ manage.html.ep
+% layout 'default';
+% title 'Manage Countdowns';
+<div class="topbar">
+  <h1>Add / Remove Countdowns (<%= $count %> / <%= $max_countdowns %>)</h1>
+  <a href="/" class="nav-link">&larr; Back to Dashboard</a>
+</div>
+
+<div class="manage-box">
+  % if ($error) {
+    <div class="banner banner-stop" style="margin-bottom: 1rem;"><%= $error %></div>
+  % }
+  % if ($notice) {
+    <div class="banner banner-done" style="margin-bottom: 1rem;"><%= $notice %></div>
+  % }
+
+  <div class="card" style="margin-bottom: 1.5rem;">
+    <h2>Add New Countdown</h2>
+    % if ($count >= $max_countdowns) {
+      <p>You have reached the maximum of <%= $max_countdowns %> active countdowns. Remove one below before adding another.</p>
     % } else {
-      <p>Countdown active — check back daily.</p>
+      <p>Starts a fresh 21-day countdown from today (<strong><%= Time::Piece->new(time)->ymd %></strong>).</p>
+      <form method="post" action="/add">
+        %= csrf_field
+        <div class="form-row">
+          <input type="text" name="name" maxlength="60" placeholder="Unique countdown name (e.g. Flat Renovation)" required>
+          <button type="submit" class="btn-complete">Add Countdown</button>
+        </div>
+      </form>
     % }
   </div>
 
-  <form method="post" action="/reset">
-    %= csrf_field
-    <button type="submit" class="btn-reset">Reset Countdown</button>
-  </form>
-</body>
-</html>
+  <div class="card">
+    <h2>Existing Countdowns</h2>
+    % if (!@$countdowns) {
+      <p>No countdowns created yet.</p>
+    % } else {
+      <ul class="manage-list">
+        % for my $item (@$countdowns) {
+          <li>
+            <div>
+              <strong><%= $item->{name} %></strong><br>
+              <small>Started <%= $item->{start_date} %> &middot; Day <%= $item->{days_passed} %>/<%= $item->{total_target_days} %></small>
+            </div>
+            <form method="post" action="/remove/<%= $item->{id} %>" onsubmit="return confirm('Remove this countdown permanently?');">
+              %= csrf_field
+              <button type="submit" class="btn-danger">Remove</button>
+            </form>
+          </li>
+        % }
+      </ul>
+    % }
+  </div>
+</div>
