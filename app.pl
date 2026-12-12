@@ -219,6 +219,41 @@ post '/reset/:id' => sub ($c) {
     $c->redirect_to('/');
 };
 
+post '/rename/:id' => sub ($c) {
+    my $id    = $c->param('id');
+    my $state = load_state();
+    my $item  = find_countdown($state, $id);
+
+    if (!$item) {
+        $c->flash(error => 'Countdown not found.');
+        return $c->redirect_to('/manage');
+    }
+
+    my $new_name = $c->param('name') // '';
+    $new_name =~ s/\A\s+|\s+\z//g;
+
+    if ($new_name eq '' || length($new_name) > 60) {
+        $c->flash(error => 'Please enter a countdown name between 1 and 60 characters long.');
+        return $c->redirect_to('/manage');
+    }
+
+    for my $existing (@{$state->{countdowns}}) {
+        next if $existing->{id} eq $id;
+
+        if (lc($existing->{name}) eq lc($new_name)) {
+            $c->flash(error => "A countdown named \"$new_name\" already exists.");
+            return $c->redirect_to('/manage');
+        }
+
+        my $old_name = $item->{name};
+        $item->{name} = $new_name;
+        save_state($state);
+
+        $c->flash(notice => "Renamed \"old_name\" to \"$new_name\".");
+        $c->redirect_to('/manage');
+    }
+};
+
 app->start;
 
 __DATA__
@@ -371,12 +406,44 @@ __DATA__
       border-radius: 8px;
       background: #f6f8fa;
     }
+    .manage-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .rename-form {
+      display: flex;
+      gap: 0.4rem;
+    }
+    .rename-form input[type="text"] {
+      padding: 0.35rem 0.6rem;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 0.88rem;
+      width: 190px;
+    }
+    .btn-save {
+      background: #0969da;
+      color: #fff;
+      border-color: #0969da;
+      font-size: 0.85rem;
+      padding: 0.35rem 0.75rem;
+    }
   </style>
 </head>
 <body>
   <%= content %>
 </body>
 </html>
+
+@@ index.html.ep
+% layout 'default';
+% title 'Countdown Tracker';
+<div class="topbar">
+  <h1>Countdown Tracker (<%= $count %> / <%= $max_countdowns %>)</h1>
+  <a href="/manage" class="nav-link">Add / Remove Countdowns</a>
+</div>
 
 @@ index.html.ep
 % layout 'default';
@@ -483,10 +550,17 @@ __DATA__
               <strong><%= $item->{name} %></strong><br>
               <small>Started <%= $item->{start_date} %> &middot; Day <%= $item->{days_passed} %>/<%= $item->{total_target_days} %></small>
             </div>
-            <form method="post" action="/remove/<%= $item->{id} %>" onsubmit="return confirm('Remove this countdown permanently?');">
-              %= csrf_field
-              <button type="submit" class="btn-danger">Remove</button>
-            </form>
+            <div class="manage-actions">
+              <form class="rename-form" method="post" action="/rename/<%= $item->{id} %>">
+                %= csrf_field
+                <input type="text" name="name" maxlength="60" value="<%= $item->{name} %>" aria-label="Rename <%= $item->{name} %>" required>
+                <button type="submit" class="btn-save">Save</button>
+              </form>
+              <form method="post" action="/remove/<%= $item->{id} %>" onsubmit="return confirm('Remove this countdown permanently?');">
+                %= csrf_field
+                <button type="submit" class="btn-danger">Remove</button>
+              </form>
+            </div>
           </li>
         % }
       </ul>
