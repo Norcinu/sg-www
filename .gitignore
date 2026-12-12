@@ -1,2 +1,3 @@
 app.conf
 countdown_state.json
+Makefile.local

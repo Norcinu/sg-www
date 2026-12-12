@@ -71,7 +71,8 @@ sub compute_metrics ($item) {
     my $days_passed = int(($today - $start) / ONE_DAY);
     $days_passed = 0 if $days_passed < 0;
 
-    my $total_target_days = $BASE_DAYS + ($item->{extensions} * $EXTEND_DAYS);
+    my $base_days         = $item->{base_days} // $BASE_DAYS;
+    my $total_target_days = $base_days + ($item->{extensions} * $EXTEND_DAYS);
     my $days_remaining    = $total_target_days - $days_passed;
     $days_remaining       = 0 if $days_remaining < 0;
 
@@ -86,6 +87,7 @@ sub compute_metrics ($item) {
         current_date      => $today->ymd,
         days_passed       => $days_passed,
         days_remaining    => $days_remaining,
+        base_days         => $base_days,
         total_target_days => $total_target_days,
         extensions_used   => $item->{extensions},
         max_extensions    => $MAX_EXTENSIONS,
@@ -134,6 +136,7 @@ under sub ($c) {
 post '/add' => sub ($c) {
     my $state = load_state();
     my $name  = $c->param('name') // '';
+    my $days  = $c->param('days') // $BASE_DAYS;
     $name =~ s/\A\s+|\s+\z//g;
 
     if (@{$state->{countdowns}} >= $MAX_COUNTDOWNS) {
@@ -143,6 +146,11 @@ post '/add' => sub ($c) {
 
     if ($name eq '' || length($name) > 60) {
         $c->flash(error => 'Please enter a countdown name between 1 and 60 characters.');
+        return $c->redirect_to('/manage');
+    }
+
+    if ($days !~ /\A\d+\z/ || $days < 1 || $days > 365) {
+        $c->flash(error => 'Duration must be between 1 and 365 days.');
         return $c->redirect_to('/manage');
     }
 
@@ -156,13 +164,14 @@ post '/add' => sub ($c) {
     push @{$state->{countdowns}}, {
         id         => make_id(),
         name       => $name,
+        base_days  => int($days),
         start_date => today_midnight()->ymd,
         extensions => 0,
         completed  => 0,
     };
     save_state($state);
 
-    $c->flash(notice => "Added \"$name\".");
+    $c->flash(notice => "Added \"$name\" ($days days).");
     $c->redirect_to('/');
 };
 
@@ -430,6 +439,13 @@ __DATA__
       font-size: 0.85rem;
       padding: 0.35rem 0.75rem;
     }
+    .form-row input[type="number"] {
+      width: 110px;
+      padding: 0.55rem 0.75rem;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 0.95rem;
+    }
   </style>
 </head>
 <body>
@@ -527,11 +543,20 @@ __DATA__
     % if ($count >= $max_countdowns) {
       <p>You have reached the maximum of <%= $max_countdowns %> active countdowns. Remove one below before adding another.</p>
     % } else {
-      <p>Starts a fresh 21-day countdown from today (<strong><%= Time::Piece->new(time)->ymd %></strong>).</p>
+      <p>Starts a fresh countdown from today (<strong><%= Time::Piece->new(time)->ymd %></strong>).</p>
       <form method="post" action="/add">
         %= csrf_field
         <div class="form-row">
-          <input type="text" name="name" maxlength="60" placeholder="Unique countdown name (e.g. Flat Renovation)" required>
+          <input type="text" name="name" maxlength="60" placeholder="Unique countdown name" required>
+          <input type="number" name="days" list="day-presets" min="1" max="365" value="21" aria-label="Duration in days" title="Duration in days (1-365)" required>
+          <datalist id="day-presets">
+            <option value="7">1 week (7 days)</option>
+            <option value="14">2 weeks (14 days)</option>
+            <option value="21">3 weeks (21 days)</option>
+            <option value="30">30 days</option>
+            <option value="60">60 days</option>
+            <option value="90">90 days</option>
+          </datalist>
           <button type="submit" class="btn-complete">Add Countdown</button>
         </div>
       </form>
