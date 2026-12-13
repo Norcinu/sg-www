@@ -1,65 +1,96 @@
 #!/usr/bin/env perl
 use Mojolicious::Lite -signatures;
-use Mojo::File qw(path);
 use Mojo::JSON qw(decode_json encode_json);
+use Mojo::File qw(path);
+use Mojo::Util qw(secure_compare);
+use Digest::SHA qw(sha256_hex);
 use Time::Piece;
 use Time::Seconds qw(ONE_DAY);
 
-my $config = plugin 'Config' => {file => path(__FILE__)->sibling('app.conf')};
-app->secrets($config->{secrets});
-app->sessions->secure(1) if app->mode eq 'production';
-
-my $STATE_FILE     = path(__FILE__)->sibling('countdown_state.json');
-my $BASE_DAYS      = 21; # 3 weeks
-my $EXTEND_DAYS    = 7;  # 1 week per extension
+my $STATE_FILE     = app->home->child('countdown_state.json');
+my $BASE_DAYS      = 21;
+my $EXTEND_DAYS    = 7;
 my $MAX_EXTENSIONS = 3;
 my $MAX_COUNTDOWNS = 5;
 
-sub today_midnight {
+# Load secrets and admin credentials from app.conf (fallback for local dev)
+my $config = plugin 'Config' => {
+    file    => app->home->child('app.conf'),
+    default => {
+        secrets    => ['change-me-in-production-app-conf'],
+        admin_salt => '',
+        admin_hash => '',
+    },
+};
+app->secrets($config->{secrets});
+
+# Harden session cookies (requires HTTPS / MOJO_REVERSE_PROXY=1 in production)
+app->sessions->cookie_name('sgleed_countdown');
+app->sessions->secure(1) if app->mode eq 'production';
+app->sessions->samesite('Lax');
+
+sub today_midnight () {
     my $now = localtime;
     return Time::Piece->strptime($now->ymd, '%Y-%m-%d');
 }
 
-sub make_id {
+sub make_id () {
     return sprintf('%x%04x', time, int(rand(0xffff)));
 }
 
-sub load_state {
-    if (-e $STATE_FILE) {
-        my $data = decode_json($STATE_FILE->slurp);
-
-        # Auto-migrate legacy single-countdown JSON format if present
-        if (ref $data eq 'HASH' && !exists $data->{countdowns} && exists $data->{start_date}) {
-            my $migrated = {
-                countdowns => [{
-                    id         => make_id(),
-                    name       => 'Primary Countdown',
-                    start_date => $data->{start_date},
-                    extensions => $data->{extensions} // 0,
-                    completed  => $data->{completed}  // 0,
-                }],
-            };
-            save_state($migrated);
-            return $migrated;
-        }
-
-        $data->{countdowns} //= [];
-        return $data;
-    }
-
-    my $state = {countdowns => []};
-    save_state($state);
-    return $state;
+sub save_state ($state) {
+    my $tmp = path("$STATE_FILE.tmp.$$");
+    $tmp->spew(encode_json($state));
+    rename($tmp, $STATE_FILE) or die "Failed to replace state file: $!";
 }
 
-sub save_state ($state) {
-    $STATE_FILE->spew(encode_json($state));
+sub load_state () {
+    if (-e $STATE_FILE) {
+        my $raw  = $STATE_FILE->slurp;
+        my $data = eval { decode_json($raw) };
+        if ($data && ref($data) eq 'HASH') {
+            # Migrate legacy single-countdown JSON structure automatically
+            if (exists $data->{start_date} && !exists $data->{countdowns}) {
+                my $migrated = {
+                    countdowns => [
+                        {
+                            id         => make_id(),
+                            name       => 'Primary Countdown',
+                            base_days  => $BASE_DAYS,
+                            start_date => $data->{start_date},
+                            extensions => $data->{extensions} // 0,
+                            completed  => $data->{completed}  // 0,
+                        }
+                    ]
+                };
+                save_state($migrated);
+                return $migrated;
+            }
+            if (ref($data->{countdowns}) eq 'ARRAY') {
+                return $data;
+            }
+        }
+    }
+
+    my $initial = {
+        countdowns => [
+            {
+                id         => make_id(),
+                name       => 'Primary Countdown',
+                base_days  => $BASE_DAYS,
+                start_date => today_midnight()->ymd,
+                extensions => 0,
+                completed  => 0,
+            }
+        ]
+    };
+    save_state($initial);
+    return $initial;
 }
 
 sub find_countdown ($state, $id) {
-    return unless defined $id;
     for my $item (@{$state->{countdowns}}) {
-        return $item if ($item->{id} // '') eq $id;
+        return $item if $item->{id} eq $id;
     }
     return undef;
 }
@@ -98,42 +129,87 @@ sub compute_metrics ($item) {
     };
 }
 
-get '/' => sub ($c) {
-    my $state = load_state();
-    my @cards = map { compute_metrics($_) } @{$state->{countdowns}};
-
-    $c->stash(
-        countdowns     => \@cards,
-        count          => scalar(@cards),
-        max_countdowns => $MAX_COUNTDOWNS,
-    );
-    $c->render(template => 'index');
+helper is_admin => sub ($c) {
+    return $c->session('is_admin') ? 1 : 0;
 };
 
-get '/manage' => sub ($c) {
-    my $state = load_state();
-    my @cards = map { compute_metrics($_) } @{$state->{countdowns}};
+# Public read-only dashboard
+get '/' => sub ($c) {
+    my $state      = load_state();
+    my @countdowns = map { compute_metrics($_) } @{$state->{countdowns}};
+    $c->render(
+        template       => 'index',
+        countdowns     => \@countdowns,
+        count          => scalar(@countdowns),
+        max_countdowns => $MAX_COUNTDOWNS,
+        notice         => $c->flash('notice'),
+    );
+};
 
-    $c->stash(
-        countdowns     => \@cards,
-        count          => scalar(@cards),
+# Admin login / logout routes
+get '/login' => sub ($c) {
+    return $c->redirect_to('/manage') if $c->is_admin;
+    $c->render(template => 'login', error => $c->flash('error'));
+};
+
+post '/login' => sub ($c) {
+    if ($c->validation->csrf_protect->has_error('csrf_token')) {
+        $c->render(text => 'Bad CSRF token', status => 403);
+        return;
+    }
+
+    my $password = $c->param('password') // '';
+    my $salt     = $c->app->config->{admin_salt} // '';
+    my $expected = $c->app->config->{admin_hash} // '';
+    my $actual   = sha256_hex($salt . $password);
+
+    if ($expected ne '' && secure_compare($actual, $expected)) {
+        $c->session(is_admin => 1, expiration => 2592000); # 30 days
+        return $c->redirect_to('/manage');
+    }
+
+    $c->flash(error => 'Invalid password.');
+    $c->redirect_to('/login');
+};
+
+post '/logout' => sub ($c) {
+    if ($c->validation->csrf_protect->has_error('csrf_token')) {
+        $c->render(text => 'Bad CSRF token', status => 403);
+        return;
+    }
+    $c->session(expires => 1);
+    $c->redirect_to('/');
+};
+
+# Protected admin routes (requires logged-in session + CSRF token on POST)
+my $admin = under sub ($c) {
+    if (!$c->is_admin) {
+        $c->redirect_to('/login');
+        return undef;
+    }
+    if ($c->req->method eq 'POST') {
+        if ($c->validation->csrf_protect->has_error('csrf_token')) {
+            $c->render(text => 'Bad CSRF token', status => 403);
+            return undef;
+        }
+    }
+    return 1;
+};
+
+$admin->get('/manage' => sub ($c) {
+    my $state      = load_state();
+    my @countdowns = map { compute_metrics($_) } @{$state->{countdowns}};
+    $c->render(
+        template       => 'manage',
+        countdowns     => \@countdowns,
+        count          => scalar(@countdowns),
         max_countdowns => $MAX_COUNTDOWNS,
         error          => $c->flash('error'),
         notice         => $c->flash('notice'),
     );
-    $c->render(template => 'manage');
-};
+});
 
-# Validate CSRF token for all browser POST routes
-under sub ($c) {
-    my $v = $c->validation;
-    return 1 unless $v->csrf_protect->has_error('csrf_token');
-
-    $c->render(text => 'Bad CSRF token!', status => 403);
-    return undef;
-};
-
-post '/add' => sub ($c) {
+$admin->post('/add' => sub ($c) {
     my $state = load_state();
     my $name  = $c->param('name') // '';
     my $days  = $c->param('days') // $BASE_DAYS;
@@ -173,62 +249,9 @@ post '/add' => sub ($c) {
 
     $c->flash(notice => "Added \"$name\" ($days days).");
     $c->redirect_to('/');
-};
+});
 
-post '/remove/:id' => sub ($c) {
-    my $id    = $c->param('id');
-    my $state = load_state();
-    my $item  = find_countdown($state, $id);
-
-    if ($item) {
-        my $removed_name = $item->{name};
-        @{$state->{countdowns}} = grep { $_->{id} ne $id } @{$state->{countdowns}};
-        save_state($state);
-        $c->flash(notice => "Removed \"$removed_name\".");
-    }
-
-    $c->redirect_to('/manage');
-};
-
-post '/complete/:id' => sub ($c) {
-    my $id    = $c->param('id');
-    my $state = load_state();
-    my $item  = find_countdown($state, $id);
-
-    if ($item && !$item->{completed}) {
-        $item->{completed} = 1;
-        save_state($state);
-    }
-    $c->redirect_to('/');
-};
-
-post '/extend/:id' => sub ($c) {
-    my $id    = $c->param('id');
-    my $state = load_state();
-    my $item  = find_countdown($state, $id);
-
-    if ($item && !$item->{completed} && $item->{extensions} < $MAX_EXTENSIONS) {
-        $item->{extensions}++;
-        save_state($state);
-    }
-    $c->redirect_to('/');
-};
-
-post '/reset/:id' => sub ($c) {
-    my $id    = $c->param('id');
-    my $state = load_state();
-    my $item  = find_countdown($state, $id);
-
-    if ($item) {
-        $item->{start_date} = today_midnight()->ymd;
-        $item->{extensions} = 0;
-        $item->{completed}  = 0;
-        save_state($state);
-    }
-    $c->redirect_to('/');
-};
-
-post '/rename/:id' => sub ($c) {
+$admin->post('/rename/:id' => sub ($c) {
     my $id    = $c->param('id');
     my $state = load_state();
     my $item  = find_countdown($state, $id);
@@ -242,26 +265,73 @@ post '/rename/:id' => sub ($c) {
     $new_name =~ s/\A\s+|\s+\z//g;
 
     if ($new_name eq '' || length($new_name) > 60) {
-        $c->flash(error => 'Please enter a countdown name between 1 and 60 characters long.');
+        $c->flash(error => 'Please enter a countdown name between 1 and 60 characters.');
         return $c->redirect_to('/manage');
     }
 
     for my $existing (@{$state->{countdowns}}) {
         next if $existing->{id} eq $id;
-
         if (lc($existing->{name}) eq lc($new_name)) {
             $c->flash(error => "A countdown named \"$new_name\" already exists.");
             return $c->redirect_to('/manage');
         }
-
-        my $old_name = $item->{name};
-        $item->{name} = $new_name;
-        save_state($state);
-
-        $c->flash(notice => "Renamed \"old_name\" to \"$new_name\".");
-        $c->redirect_to('/manage');
     }
-};
+
+    my $old_name  = $item->{name};
+    $item->{name} = $new_name;
+    save_state($state);
+
+    $c->flash(notice => "Renamed \"$old_name\" to \"$new_name\".");
+    $c->redirect_to('/manage');
+});
+
+$admin->post('/remove/:id' => sub ($c) {
+    my $id     = $c->param('id');
+    my $state  = load_state();
+    my $before = scalar(@{$state->{countdowns}});
+    @{$state->{countdowns}} = grep { $_->{id} ne $id } @{$state->{countdowns}};
+
+    if (scalar(@{$state->{countdowns}}) < $before) {
+        save_state($state);
+        $c->flash(notice => 'Countdown removed.');
+    }
+    $c->redirect_to('/manage');
+});
+
+$admin->post('/complete/:id' => sub ($c) {
+    my $state = load_state();
+    if (my $item = find_countdown($state, $c->param('id'))) {
+        my $metrics = compute_metrics($item);
+        if ($metrics->{is_due} && !$metrics->{hard_stopped}) {
+            $item->{completed} = 1;
+            save_state($state);
+        }
+    }
+    $c->redirect_to('/');
+});
+
+$admin->post('/extend/:id' => sub ($c) {
+    my $state = load_state();
+    if (my $item = find_countdown($state, $c->param('id'))) {
+        my $metrics = compute_metrics($item);
+        if ($metrics->{is_due} && $metrics->{can_extend} && !$item->{completed}) {
+            $item->{extensions} += 1;
+            save_state($state);
+        }
+    }
+    $c->redirect_to('/');
+});
+
+$admin->post('/reset/:id' => sub ($c) {
+    my $state = load_state();
+    if (my $item = find_countdown($state, $c->param('id'))) {
+        $item->{start_date} = today_midnight()->ymd;
+        $item->{extensions} = 0;
+        $item->{completed}  = 0;
+        save_state($state);
+    }
+    $c->redirect_to('/');
+});
 
 app->start;
 
@@ -275,146 +345,130 @@ __DATA__
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title><%= title %></title>
   <style>
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      max-width: 1120px;
+      max-width: 960px;
       margin: 2.5rem auto;
-      padding: 0 1.25rem;
-      line-height: 1.5;
-      color: #1f2328;
+      padding: 0 1rem;
+      color: #1a1a1a;
+      background: #f6f8fa;
     }
     .topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 1.75rem;
-      padding-bottom: 0.75rem;
-      border-bottom: 1px solid #d0d7de;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      flex-wrap: wrap;
     }
-    .topbar h1 {
-      font-size: 1.45rem;
-      margin: 0;
-    }
+    h1 { margin: 0; font-size: 1.5rem; }
+    h2 { margin: 0 0 0.75rem; font-size: 1.15rem; word-break: break-word; }
     .nav-link {
       display: inline-block;
-      padding: 0.45rem 0.95rem;
-      border-radius: 6px;
+      padding: 0.5rem 0.9rem;
+      background: #fff;
       border: 1px solid #d0d7de;
-      background: #f6f8fa;
-      color: #1f2328;
+      border-radius: 6px;
+      color: #0969da;
       text-decoration: none;
+      font-weight: 600;
       font-size: 0.9rem;
-      font-weight: 500;
     }
-    .nav-link:hover { background: #eaeef2; }
+    .nav-link:hover { background: #f3f4f6; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 1.5rem;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.25rem;
     }
-    /* Center the final card when there is an odd count (1, 3, or 5) */
-    .grid > .card:last-child:nth-child(odd) {
-      grid-column: 1 / -1;
-      width: 100%;
-      max-width: calc(50% - 0.75rem);
-      margin: 0 auto;
-    }
-    @media (max-width: 720px) {
+    @media (max-width: 680px) {
       .grid { grid-template-columns: 1fr; }
-      .grid > .card:last-child:nth-child(odd) { max-width: 100%; }
+    }
+    @media (min-width: 681px) {
+      .grid > .card:last-child:nth-child(odd) {
+        grid-column: 1 / -1;
+        max-width: calc(50% - 0.625rem);
+        width: 100%;
+        justify-self: center;
+      }
     }
     .card {
+      background: #fff;
       border: 1px solid #d0d7de;
-      border-radius: 8px;
-      padding: 1.5rem;
-      background: #f6f8fa;
+      border-radius: 10px;
+      padding: 1.35rem;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
     }
-    .card h2 {
-      margin: 0 0 0.75rem 0;
-      font-size: 1.2rem;
-    }
-    .stats {
-      list-style: none;
-      padding: 0;
-      margin: 0.5rem 0 1rem 0;
-    }
+    .stats { list-style: none; padding: 0; margin: 0 0 1rem; }
     .stats li {
-      padding: 0.4rem 0;
-      border-bottom: 1px solid #e5e8ec;
       display: flex;
       justify-content: space-between;
+      padding: 0.45rem 0;
+      border-bottom: 1px solid #eaeef2;
+      font-size: 0.95rem;
     }
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-      margin-top: 1rem;
-    }
-    .card-footer {
-      margin-top: 1.25rem;
-      padding-top: 0.75rem;
-      border-top: 1px solid #e5e8ec;
-      display: flex;
-      justify-content: flex-end;
-    }
-    button {
-      padding: 0.5rem 1rem;
-      border-radius: 6px;
-      border: 1px solid #1f2328;
-      font-size: 0.9rem;
-      cursor: pointer;
-    }
-    .btn-complete { background: #1a7f37; color: #fff; border-color: #1a7f37; }
-    .btn-extend   { background: #0969da; color: #fff; border-color: #0969da; }
-    .btn-danger   { background: #cf222e; color: #fff; border-color: #cf222e; }
-    .btn-reset    { background: #fff; color: #57606a; border-color: #d0d7de; font-size: 0.82rem; padding: 0.35rem 0.75rem; }
+    .stats li:last-child { border-bottom: none; }
     .banner {
-      padding: 0.75rem 1rem;
+      padding: 0.65rem 0.85rem;
       border-radius: 6px;
       font-weight: 600;
-      margin-top: 0.75rem;
+      font-size: 0.9rem;
+      margin-bottom: 0.75rem;
     }
-    .banner-done { background: #dafbe1; color: #116329; }
-    .banner-stop { background: #ffebe9; color: #82071e; }
-    .manage-box {
-      max-width: 640px;
-      margin: 0 auto;
-    }
-    .form-row {
+    .banner-done { background: #dafbe1; color: #1a7f37; }
+    .banner-stop { background: #ffebe9; color: #cf222e; }
+    .actions {
       display: flex;
-      gap: 0.75rem;
-      margin-top: 0.75rem;
+      gap: 0.6rem;
+      margin-bottom: 0.75rem;
+      flex-wrap: wrap;
     }
-    .form-row input[type="text"] {
+    button {
+      padding: 0.55rem 1rem;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .btn-complete { background: #1f883d; color: #fff; border-color: #1f883d; }
+    .btn-extend   { background: #0969da; color: #fff; border-color: #0969da; }
+    .btn-reset    { background: #f6f8fa; color: #57606a; width: 100%; }
+    .btn-danger   { background: #cf222e; color: #fff; border-color: #cf222e; font-size: 0.85rem; padding: 0.35rem 0.75rem; }
+    .btn-save     { background: #0969da; color: #fff; border-color: #0969da; font-size: 0.85rem; padding: 0.35rem 0.75rem; }
+    .card-footer  { margin-top: 0.75rem; }
+    .manage-box   { max-width: 640px; margin: 0 auto; }
+    .form-row     { display: flex; gap: 0.6rem; margin-top: 0.75rem; flex-wrap: wrap; }
+    .form-row input[type="text"],
+    .form-row input[type="password"] {
       flex: 1;
+      min-width: 180px;
       padding: 0.55rem 0.75rem;
       border: 1px solid #d0d7de;
       border-radius: 6px;
       font-size: 0.95rem;
     }
-    .manage-list {
-      list-style: none;
-      padding: 0;
-      margin: 1rem 0 0 0;
+    .form-row input[type="number"] {
+      width: 110px;
+      padding: 0.55rem 0.75rem;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 0.95rem;
     }
+    .manage-list { list-style: none; padding: 0; margin: 0; }
     .manage-list li {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 0.65rem 0;
-      border-bottom: 1px solid #e5e8ec;
+      gap: 0.75rem;
+      padding: 0.75rem 0;
+      border-bottom: 1px solid #eaeef2;
+      flex-wrap: wrap;
     }
-    .empty-state {
-      text-align: center;
-      padding: 3rem 1rem;
-      border: 1px dashed #d0d7de;
-      border-radius: 8px;
-      background: #f6f8fa;
-    }
+    .manage-list li:last-child { border-bottom: none; }
     .manage-actions {
       display: flex;
       align-items: center;
@@ -430,21 +484,14 @@ __DATA__
       border: 1px solid #d0d7de;
       border-radius: 6px;
       font-size: 0.88rem;
-      width: 190px;
+      width: 185px;
     }
-    .btn-save {
-      background: #0969da;
-      color: #fff;
-      border-color: #0969da;
-      font-size: 0.85rem;
-      padding: 0.35rem 0.75rem;
-    }
-    .form-row input[type="number"] {
-      width: 110px;
-      padding: 0.55rem 0.75rem;
+    .empty-state {
+      text-align: center;
+      padding: 2.5rem 1rem;
+      background: #fff;
       border: 1px solid #d0d7de;
-      border-radius: 6px;
-      font-size: 0.95rem;
+      border-radius: 10px;
     }
   </style>
 </head>
@@ -458,21 +505,29 @@ __DATA__
 % title 'Countdown Tracker';
 <div class="topbar">
   <h1>Countdown Tracker (<%= $count %> / <%= $max_countdowns %>)</h1>
-  <a href="/manage" class="nav-link">Add / Remove Countdowns</a>
+  % if (is_admin) {
+    <div class="manage-actions">
+      <a href="/manage" class="nav-link">Manage Countdowns</a>
+      <form method="post" action="/logout">
+        %= csrf_field
+        <button type="submit" class="btn-reset" style="width: auto;">Logout</button>
+      </form>
+    </div>
+  % } else {
+    <a href="/login" class="nav-link">Admin Login</a>
+  % }
 </div>
 
-@@ index.html.ep
-% layout 'default';
-% title 'Countdown Tracker';
-<div class="topbar">
-  <h1>Countdown Tracker (<%= $count %> / <%= $max_countdowns %>)</h1>
-  <a href="/manage" class="nav-link">Add / Remove Countdowns</a>
-</div>
+% if (my $notice = stash('notice')) {
+  <div class="banner banner-done" style="margin-bottom: 1rem;"><%= $notice %></div>
+% }
 
 % if (!@$countdowns) {
   <div class="empty-state">
     <p>No active countdowns yet.</p>
-    <a href="/manage" class="nav-link">Create your first countdown</a>
+    % if (is_admin) {
+      <a href="/manage" class="nav-link">Create your first countdown</a>
+    % }
   </div>
 % } else {
   <div class="grid">
@@ -494,40 +549,74 @@ __DATA__
             <div class="banner banner-stop">Final extension reached (3 of 3). Countdown stopped.</div>
           % } elsif ($item->{is_due}) {
             <p><strong>Time is up!</strong> Mark as completed or extend by 1 week.</p>
-            <div class="actions">
-              <form method="post" action="/complete/<%= $item->{id} %>">
-                %= csrf_field
-                <button type="submit" class="btn-complete">Completed</button>
-              </form>
-              % if ($item->{can_extend}) {
-                <form method="post" action="/extend/<%= $item->{id} %>">
+            % if (is_admin) {
+              <div class="actions">
+                <form method="post" action="/complete/<%= $item->{id} %>">
                   %= csrf_field
-                  <button type="submit" class="btn-extend">Extend (+1 Week)</button>
+                  <button type="submit" class="btn-complete">Completed</button>
                 </form>
-              % }
-            </div>
+                % if ($item->{can_extend}) {
+                  <form method="post" action="/extend/<%= $item->{id} %>">
+                    %= csrf_field
+                    <button type="submit" class="btn-extend">Extend (+1 Week)</button>
+                  </form>
+                % }
+              </div>
+            % }
           % } else {
             <p>Countdown active — check back daily.</p>
           % }
         </div>
 
-        <div class="card-footer">
-          <form method="post" action="/reset/<%= $item->{id} %>" onsubmit="return confirm('Reset timer for &quot;<%= $item->{name} %>&quot; back to Day 0?');">
-            %= csrf_field
-            <button type="submit" class="btn-reset">Reset Timer</button>
-          </form>
-        </div>
+        % if (is_admin) {
+          <div class="card-footer">
+            <form method="post" action="/reset/<%= $item->{id} %>" onsubmit="return confirm('Reset timer for &quot;<%= $item->{name} %>&quot; back to Day 0?');">
+              %= csrf_field
+              <button type="submit" class="btn-reset">Reset Timer</button>
+            </form>
+          </div>
+        % }
       </div>
     % }
   </div>
 % }
 
+@@ login.html.ep
+% layout 'default';
+% title 'Admin Login';
+<div class="topbar">
+  <h1>Admin Login</h1>
+  <a href="/" class="nav-link">&larr; Back to Dashboard</a>
+</div>
+
+<div class="manage-box">
+  % if ($error) {
+    <div class="banner banner-stop" style="margin-bottom: 1rem;"><%= $error %></div>
+  % }
+  <div class="card">
+    <h2>Sign In to Manage Countdowns</h2>
+    <form method="post" action="/login">
+       <input type="hidden" name="csrf_token" value="<%= csrf_token %>">
+       <div class="form-row">
+         <input type="password" name="password" placeholder="Admin password" autofocus required>
+         <button type="submit" class="btn-complete">Log In</button>
+       </div>
+     </form>
+  </div>
+</div>
+
 @@ manage.html.ep
 % layout 'default';
 % title 'Manage Countdowns';
 <div class="topbar">
-  <h1>Add / Remove Countdowns (<%= $count %> / <%= $max_countdowns %>)</h1>
-  <a href="/" class="nav-link">&larr; Back to Dashboard</a>
+  <h1>Manage Countdowns (<%= $count %> / <%= $max_countdowns %>)</h1>
+  <div class="manage-actions">
+    <a href="/" class="nav-link">&larr; Back to Dashboard</a>
+    <form method="post" action="/logout">
+      %= csrf_field
+      <button type="submit" class="btn-reset" style="width: auto;">Logout</button>
+    </form>
+  </div>
 </div>
 
 <div class="manage-box">

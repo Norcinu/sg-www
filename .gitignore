@@ -1,3 +1,4 @@
 app.conf
 countdown_state.json
 Makefile.local
+Makefile-without-include
